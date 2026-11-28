@@ -1,0 +1,17 @@
+# Default domain and architectural judging rules for CheckCode24.
+# Rules are evaluated deterministically in Stage 5 and surfaced to Stage 6.
+
+version: 1
+
+limits:
+  top_n_findings: 10
+  max_graph_nodes_rendered: 150
+  max_excerpt_lines: 80
+
+thresholds:
+  high_churn_commits: 20
+  high_fan_in: 15
+  high_fan_out: 15
+  max_file_loc: 600
+
+boundaries: []

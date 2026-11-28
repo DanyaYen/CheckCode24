@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "checkcode24"
+version = "0.1.0"
+description = "Codebase visualization and architectural judging tool (CHECK24 x hackaTUM challenge)"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = [
+    "networkx",
+    "openai",
+    "pyyaml",
+    "click",
+    "rich",
+]
+
+[project.scripts]
+codejudge = "src.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["src*"]
