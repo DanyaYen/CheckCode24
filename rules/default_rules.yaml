@@ -4,7 +4,8 @@
 version: 1
 
 limits:
-  top_n_findings: 10
+  top_n_findings: 10          # findings escalated to the Tier-2 judge
+  triage_candidates: 50       # hotspots sent to Tier-1 triage
   max_graph_nodes_rendered: 150
   max_excerpt_lines: 80
 
@@ -14,4 +15,37 @@ thresholds:
   high_fan_out: 15
   max_file_loc: 600
 
-boundaries: []
+# Architecture layers, ordered from top (may depend on lower) to bottom.
+# A dependency from a lower layer to a higher one is a violation. A file belongs to the
+# first layer whose pattern matches its path (fnmatch: `*` also matches `/`).
+# These universal defaults follow the common Java/Spring, TS and Python layout
+# conventions (web -> service -> repository -> domain) and are inert on repos that do
+# not use those directory names. Layers may also be selected by module name:
+# `modules: ["java:core"]`.
+layers:
+  - name: web
+    paths: ["*/web/*", "web/*", "*/rest/*", "rest/*",
+            "*/controller/*", "controller/*", "*/controllers/*", "controllers/*",
+            "*/resource/*", "resource/*"]
+  - name: service
+    paths: ["*/service/*", "service/*", "*/services/*", "services/*"]
+  - name: repository
+    paths: ["*/repository/*", "repository/*", "*/repositories/*", "repositories/*"]
+  - name: domain
+    paths: ["*/domain/*", "domain/*", "*/entity/*", "entity/*", "*/entities/*", "entities/*"]
+
+# Forbidden dependencies. `from` / `to` are glob pattern(s) matched against a file's
+# module name (e.g. "java:exercise", "app:course") OR its path. Every matching import
+# edge becomes an `architecture_violation` flag on the importing file.
+# Layer rules only forbid upward imports; skipping a layer downward is caught here.
+# Example (module boundaries):
+#   - name: core-is-leaf
+#     from: "java:core"
+#     to: ["java:*", "app:*"]
+#     reason: "core must not depend on feature modules"
+forbidden_module_dependencies:
+  - name: web-bypasses-service
+    from: ["*/web/*", "web/*", "*/rest/*", "rest/*", "*/controller/*", "controller/*",
+           "*/controllers/*", "controllers/*", "*/resource/*", "resource/*"]
+    to: ["*/repository/*", "repository/*", "*/repositories/*", "repositories/*"]
+    reason: "controllers/resources should go through a service, not access repositories directly"
