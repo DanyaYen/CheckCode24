@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -11,6 +13,7 @@ from typing import Any
 import click
 import yaml
 from rich.console import Console
+from rich.prompt import Confirm, Prompt
 from rich.table import Table
 
 from src.analyzer.compare import CompareError, DriftReport, run_compare
@@ -27,11 +30,32 @@ from src.judge.llm_judge import (
 )
 from src.judge.drift_judge import DriftVerdict, judge_drift, verdict_to_dict
 from src.judge.triage import TriageSignal, TriageUsage, signals_to_dicts, triage
+from src import targets, ui
 from src.visualizer.html_report import DEFAULT_MAX_NODES, render_report
 
-DEFAULT_RULES_PATH = Path(__file__).resolve().parent.parent / "rules" / "default_rules.yaml"
+PROJECT_ROOT = targets.PROJECT_ROOT
+DEFAULT_RULES_PATH = PROJECT_ROOT / "rules" / "default_rules.yaml"
+# Reports and the LLM cache live in the project (not the cwd), so `codejudge` behaves the
+# same from any directory and repeated demo runs always hit the cache.
+REPORTS_DIR = PROJECT_ROOT / "reports"
+CACHE_DIR = PROJECT_ROOT / DEFAULT_CACHE_DIR
+MODES: dict[str, str] = {
+    "1": "Full AI Audit (Jev + DeepSeek)",
+    "2": "AI Drift Compare (Pre/Post Mar 2025)",
+    "3": "Fast Deterministic Only",
+}
 
 console = Console()
+
+
+def _load_env() -> None:
+    """Load `.env` from the cwd (if any) and from the project root (works from anywhere)."""
+    try:
+        from dotenv import find_dotenv, load_dotenv
+    except ImportError:
+        return
+    load_dotenv(find_dotenv(usecwd=True), override=False)
+    load_dotenv(PROJECT_ROOT / ".env", override=False)
 
 
 def load_rules(path: Path) -> dict[str, Any]:
@@ -47,29 +71,10 @@ def load_rules(path: Path) -> dict[str, Any]:
 
 def _print_summary(result: AnalysisResult, top: int, timings: dict[str, float]) -> None:
     """Render the deterministic Rich terminal summary."""
-    total_loc = sum(f.loc for f in result.findings)
-    cycles_label = f"{len(result.cycles)}"
-    if result.cycle_search_truncated:
-        cycles_label += " (search capped)"
-
     console.print()
-    console.print(f"[bold]CheckCode24[/bold] · [cyan]{result.root_path}[/cyan]")
+    ui.repo_panel(console, result)
     console.print(
-        f"  commit [bold]{result.commit_sha}[/bold] · "
-        f"files [bold]{result.total_files}[/bold] · "
-        f"LOC [bold]{total_loc}[/bold] · "
-        f"edges [bold]{result.total_edges}[/bold] · "
-        f"cycles [bold]{cycles_label}[/bold] · "
-        f"cyclic components [bold]{result.cyclic_components}[/bold]"
-    )
-    if result.health is not None:
-        console.print(
-            f"  health [bold]{result.health.grade}[/bold] ({result.health.score:.1f}/100) · "
-            f"modules [bold]{len(result.modules)}[/bold] · "
-            f"architecture violations [bold]{len(result.violations)}[/bold]"
-        )
-    console.print(
-        "  [dim]"
+        f"  [dim]{result.total_edges:,} import edges · {result.cyclic_components} cyclic components · "
         + " · ".join(f"{stage} {secs:.2f}s" for stage, secs in timings.items())
         + "[/dim]"
     )
@@ -203,77 +208,169 @@ def run_pipeline(
     def stage(label: str, key: str, fn: Any) -> Any:
         t0 = time.perf_counter()
         if status:
-            with console.status(label):
+            with _stage(label):
                 out = fn()
         else:
             out = fn()
         timings[key] = time.perf_counter() - t0
         return out
 
-    repo_info = stage("Stage 1: repository & churn…", "repo", lambda: analyze_repository(path))
-    parse_result = stage("Stage 2: parsing sources…", "parse", lambda: parse_repository(path))
-    return stage("Stages 3+5: graph, cycles, risk scores…", "graph+analyze",
+    repo_info = stage("1/7 Repository · commit & churn", "repo", lambda: analyze_repository(path))
+    parse_result = stage("2/7 Parse · Java / TS / JS / Python / C/C++ dependencies", "parse",
+                         lambda: parse_repository(path))
+    return stage("3+5/7 Model & Analyze · graph, cycles, rules, risk", "graph+analyze",
                  lambda: analyze(parse_result, repo_info, thresholds=thresholds, rules=rules))
 
 
-@click.group()
-def main() -> None:
-    """Codebase visualization and architectural judging tool."""
+class _stage:
+    """Spinner while a stage runs, then one compact `✓ label  1.23s` line."""
+
+    def __init__(self, label: str) -> None:
+        self.label = label
+        self.status = console.status(f"[bold blue]{label}[/bold blue]…", spinner="dots")
+
+    def __enter__(self) -> _stage:
+        self.t0 = time.perf_counter()
+        self.status.__enter__()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.status.__exit__(exc_type, exc, tb)
+        secs = time.perf_counter() - self.t0
+        mark = "[green]✓[/green]" if exc_type is None else "[red]✗[/red]"
+        console.print(f"  {mark} {self.label} [dim]{secs:.2f}s[/dim]")
+
+
+class SmartGroup(click.Group):
+    """`codejudge <path|url>` is shorthand for `codejudge analyze <path|url> --open`."""
+
+    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        if args and args[0] not in self.commands and not args[0].startswith("-"):
+            ctx.meta["shorthand"] = True
+            args = ["analyze", *args]
+        return super().parse_args(ctx, args)
+
+    def format_usage(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
+        formatter.write_usage(ctx.command_path, "[TARGET | COMMAND] [OPTIONS]")
+
+
+EPILOG = """\b
+Examples:
+  codejudge                                   interactive menu (pick repo + mode)
+  codejudge ../repos/Artemis                  full AI audit, opens the report
+  codejudge https://github.com/ls1intum/Artemis   clone (history since 2025-02-01) + audit
+  codejudge . --no-llm --no-open              fast deterministic run, no browser
+  codejudge compare ../repos/Artemis          AI drift: before vs. after 2025-03-01
+"""
+
+
+@click.group(cls=SmartGroup, invoke_without_command=True, epilog=EPILOG,
+             context_settings={"help_option_names": ["-h", "--help"]})
+@click.pass_context
+def main(ctx: click.Context) -> None:
+    """CheckCode24 · Evidence-Based Codebase Judge.
+
+    Run without arguments for an interactive menu, pass a local path or GitHub URL
+    for a full audit, or use the `analyze` / `compare` subcommands for scripting.
+    """
+    _load_env()
+    if ctx.invoked_subcommand is None:
+        _interactive(ctx)
+
+
+def _resolve_target(target: str) -> Path:
+    try:
+        if targets.is_remote(target):
+            dest = targets.repos_dir() / targets.repo_name_from_url(target)
+            if not dest.exists():
+                console.print(f"[bold blue]Cloning[/bold blue] {target} → {ui.file_link(dest)} "
+                              f"[dim](history since {targets.CLONE_SHALLOW_SINCE})[/dim]")
+            else:
+                console.print(f"[dim]Using existing clone {dest}[/dim]")
+        return targets.resolve(target)
+    except targets.TargetError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+def _should_open(ctx: click.Context, flag: bool | None) -> bool:
+    """Explicit --open/--no-open wins; otherwise open for shorthand + interactive runs only."""
+    if flag is not None:
+        return flag
+    return bool(ctx.meta.get("shorthand") or ctx.meta.get("interactive"))
+
+
+def _finish(report: Path, open_it: bool, rows: list[tuple[str, str]], title: str) -> None:
+    opened = ui.open_report(report) if open_it else None
+    console.print()
+    ui.summary_box(console, rows, report, opened, title=title)
+
+
+def _usd_short(x: float | None) -> str:
+    return "n/a" if x is None else f"${x:.4f}"
 
 
 @main.command("analyze")
-@click.argument(
-    "path", type=click.Path(exists=True, file_okay=True, dir_okay=True, path_type=Path)
-)
+@click.argument("target", metavar="TARGET")
 @click.option("--top", "top", default=5, show_default=True, type=click.IntRange(min=1),
-              help="Number of ranked hotspots to show.")
-@click.option("--out", "out", type=click.Path(dir_okay=False, path_type=Path),
-              default=Path("reports/report.html"), show_default=True,
-              help="Write the self-contained HTML report to this path (Stage 4).")
+              help="Number of ranked hotspots to judge.")
+@click.option("--out", "out", type=click.Path(dir_okay=False, path_type=Path), default=None,
+              help="HTML report path (default: reports/<repo>.html).")
 @click.option("--json", "json_out", type=click.Path(dir_okay=False, path_type=Path),
               default=None, help="Write the full deterministic analysis as JSON.")
 @click.option("--rules", "rules_path", type=click.Path(dir_okay=False, path_type=Path),
-              default=DEFAULT_RULES_PATH, show_default=True, help="Rules YAML file.")
+              default=DEFAULT_RULES_PATH, help="Rules YAML file.  [default: rules/default_rules.yaml]")
 @click.option("--no-llm", is_flag=True, default=False,
               help="Deterministic dry run: no LLM calls; facts-only summaries.")
+@click.option("--open/--no-open", "open_flag", default=None,
+              help="Open the report in the browser (default: on for `codejudge <target>` "
+                   "and the menu, off for `codejudge analyze`).")
 @click.option("--cache-dir", "cache_dir", type=click.Path(file_okay=False, path_type=Path),
-              default=DEFAULT_CACHE_DIR, show_default=True, help="LLM judgment cache directory.")
+              default=CACHE_DIR, help="LLM cache directory.  [default: .judge_cache]")
+@click.pass_context
 def analyze_cmd(
-    path: Path,
+    ctx: click.Context,
+    target: str,
     top: int,
     out: Path | None,
     json_out: Path | None,
     rules_path: Path,
     no_llm: bool,
+    open_flag: bool | None,
     cache_dir: Path,
 ) -> None:
-    """Analyze the repository at PATH and rank architectural hotspots."""
+    """Rank the architectural hotspots of TARGET (local path or GitHub URL)."""
+    path = _resolve_target(target)
+    run_analyze(path, top=top, out=out, json_out=json_out, rules_path=rules_path,
+                no_llm=no_llm, open_it=_should_open(ctx, open_flag), cache_dir=cache_dir)
+
+
+def run_analyze(
+    path: Path, top: int = 5, out: Path | None = None, json_out: Path | None = None,
+    rules_path: Path = DEFAULT_RULES_PATH, no_llm: bool = False, open_it: bool = False,
+    cache_dir: Path = CACHE_DIR,
+) -> Path:
+    """Stages 1-7 for one snapshot; returns the report path."""
     rules = load_rules(rules_path)
     timings: dict[str, float] = {}
+    out = out or REPORTS_DIR / f"{path.resolve().name}.html"
+    t_all = time.perf_counter()
+    ui.brand_header(console, f"Full audit · {path}" if not no_llm else f"Deterministic audit · {path}")
 
     result = run_pipeline(path, rules, timings, status=True)
-    _print_summary(result, top, timings)
 
-    with console.status("Stage 6a: Tier-1 Jev triage…"):
-        t0 = time.perf_counter()
+    with _stage("6a/7 Triage · Tier-1 Jev" if not no_llm else "6a/7 Triage · deterministic ranking"):
         winners, signals, t_usage = triage(result, top, use_llm=not no_llm, cache_dir=cache_dir)
-        triage_secs = time.perf_counter() - t0
-    _print_triage([m.file_path for m in winners], signals, t_usage)
-
-    with console.status("Stages 6b-7: Tier-2 judging of triaged hotspots…"):
-        t0 = time.perf_counter()
+    with _stage("6b+7/7 Judge & Explain · Tier-2" if not no_llm else "6b+7/7 Explain · fact-only summaries"):
         judgments, usage = judge_findings(
             result, winners, use_llm=not no_llm, cache_dir=cache_dir, triage_signals=signals)
-        judge_secs = time.perf_counter() - t0
+    max_nodes = int((rules.get("limits") or {}).get("max_graph_nodes_rendered", DEFAULT_MAX_NODES))
+    with _stage("Report · self-contained HTML (Stage 4 view)"):
+        report = render_report(result, judgments, usage, signals, t_usage, out, max_nodes=max_nodes)
+
+    _print_summary(result, top, timings)
+    _print_triage([m.file_path for m in winners], signals, t_usage)
     _print_judgments(judgments)
     _print_costs(t_usage, usage)
-
-    max_nodes = int((rules.get("limits") or {}).get("max_graph_nodes_rendered", DEFAULT_MAX_NODES))
-    report = render_report(result, judgments, usage, signals, t_usage, out, max_nodes=max_nodes)
-    console.print(
-        f"[green]Report written to {report}[/green] "
-        f"[dim](triage {triage_secs:.2f}s · judge {judge_secs:.2f}s)[/dim]"
-    )
 
     if json_out is not None:
         payload = result.to_dict()
@@ -289,7 +386,25 @@ def analyze_cmd(
         json_out.write_text(
             json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
         )
-        console.print(f"[green]JSON analysis written to {json_out}[/green]")
+        console.print(f"[green]JSON analysis written to {ui.file_link(json_out)}[/green]")
+
+    actionable, _ = split_judgments(judgments)
+    costs = cost_summary(t_usage, usage)
+    h = result.health
+    rows = [
+        ("Health", f"{ui.grade_badge(h.grade if h else None).markup}  {h.score:.1f}/100" if h else "n/a"),
+        ("Repository", f"{Path(result.root_path).name} @ {result.commit_sha} · "
+                       f"{result.total_files:,} files · {ui.compact(sum(f.loc for f in result.findings))} LOC"),
+    ]
+    for i, j in enumerate(actionable[:3], start=1):
+        rows.append((f"#{i} {j.severity}", f"{j.title} [cyan]{Path(j.file_path).name}:{j.line_start}-{j.line_end}[/cyan]"))
+    a, r = costs["analysis_total"], costs["run_live"]
+    rows.append(("AI cost", "off (deterministic)" if costs["cache"]["status"] == "off" else
+                 f"{_usd_short(a['usd'])} analysis · {_usd_short(r['usd'])} this run "
+                 f"[dim]({costs['cache']['status']})[/dim]"))
+    rows.append(("Time", f"{time.perf_counter() - t_all:.1f}s"))
+    _finish(report, open_it, rows, "Audit complete")
+    return report
 
 
 # ------------------------------------------------------------------ compare
@@ -378,7 +493,7 @@ def _print_verdict(v: DriftVerdict) -> None:
 
 
 @main.command("compare")
-@click.argument("path", type=click.Path(exists=True, file_okay=False, dir_okay=True, path_type=Path))
+@click.argument("target", metavar="TARGET")
 @click.option("--before", "before", default="2025-03-01", show_default=True,
               help="Cut-off date (YYYY-MM-DD); the baseline is the last commit before it.")
 @click.option("--top", "top", default=5, show_default=True, type=click.IntRange(min=1),
@@ -388,48 +503,63 @@ def _print_verdict(v: DriftVerdict) -> None:
 @click.option("--json", "json_out", type=click.Path(dir_okay=False, path_type=Path), default=None,
               help="Write the drift facts + verdict as JSON.")
 @click.option("--rules", "rules_path", type=click.Path(dir_okay=False, path_type=Path),
-              default=DEFAULT_RULES_PATH, show_default=True, help="Rules YAML file.")
+              default=DEFAULT_RULES_PATH, help="Rules YAML file.  [default: rules/default_rules.yaml]")
 @click.option("--no-llm", is_flag=True, default=False,
               help="Deterministic only: no Jev triage, no judge, rule-based drift verdict.")
+@click.option("--open/--no-open", "open_flag", default=None,
+              help="Open the report in the browser (default: off for scripted runs).")
 @click.option("--cache-dir", "cache_dir", type=click.Path(file_okay=False, path_type=Path),
-              default=DEFAULT_CACHE_DIR, show_default=True, help="LLM cache directory.")
+              default=CACHE_DIR, help="LLM cache directory.  [default: .judge_cache]")
+@click.pass_context
 def compare_cmd(
-    path: Path, before: str, top: int, out: Path | None, json_out: Path | None,
-    rules_path: Path, no_llm: bool, cache_dir: Path,
+    ctx: click.Context, target: str, before: str, top: int, out: Path | None,
+    json_out: Path | None, rules_path: Path, no_llm: bool, open_flag: bool | None, cache_dir: Path,
 ) -> None:
-    """Compare architecture at HEAD with the last commit before --before (snapshot drift)."""
+    """Compare TARGET at HEAD with its last commit before --before (architectural drift)."""
+    path = _resolve_target(target)
+    run_compare_cmd(path, before=before, top=top, out=out, json_out=json_out,
+                    rules_path=rules_path, no_llm=no_llm, open_it=_should_open(ctx, open_flag),
+                    cache_dir=cache_dir, offer_fetch=bool(ctx.meta.get("interactive")))
+
+
+def run_compare_cmd(
+    path: Path, before: str = "2025-03-01", top: int = 5, out: Path | None = None,
+    json_out: Path | None = None, rules_path: Path = DEFAULT_RULES_PATH, no_llm: bool = False,
+    open_it: bool = False, cache_dir: Path = CACHE_DIR, offer_fetch: bool = False,
+) -> Path:
+    """Snapshot drift (baseline vs. HEAD) + AI verdict; returns the report path."""
     rules = load_rules(rules_path)
     t_start = time.perf_counter()
-    try:
-        with console.status("Resolving baseline…") as st:
-            report, _before, head = run_compare(
-                path, before, lambda p: run_pipeline(p, rules), progress=st.update)
-    except CompareError as exc:
-        raise click.ClickException(str(exc)) from exc
+    ui.brand_header(console, f"AI drift compare · {path} · before vs. after {before}")
+    while True:
+        try:
+            with console.status("[bold blue]Resolving baseline…[/bold blue]") as st:
+                report, _before, head = run_compare(
+                    path, before, lambda p: run_pipeline(p, rules),
+                    progress=lambda msg: st.update(f"[bold blue]{msg}[/bold blue]"))
+            break
+        except CompareError as exc:
+            if offer_fetch and exc.fetch_args and Confirm.ask(
+                    f"[yellow]{exc}[/yellow]\n\nRun the fetch now?", default=True, console=console):
+                res = subprocess.run(exc.fetch_args, check=False)
+                if res.returncode == 0:
+                    continue
+            raise click.ClickException(str(exc)) from exc
     det_secs = time.perf_counter() - t_start
-    _print_drift(report)
+    console.print(f"  [green]✓[/green] 1-5/7 deterministic pipeline on baseline + HEAD [dim]{det_secs:.2f}s[/dim]")
 
-    with console.status("HEAD: Tier-1 triage + Tier-2 judging of top hotspots…"):
+    with _stage("6/7 HEAD findings · Jev triage + Tier-2 judge" if not no_llm else "6/7 HEAD findings · deterministic"):
         winners, signals, t_usage = triage(head, top, use_llm=not no_llm, cache_dir=cache_dir)
         judgments, usage = judge_findings(
             head, winners, use_llm=not no_llm, cache_dir=cache_dir, triage_signals=signals)
-    with console.status("Drift: Tier-1 triage of emerging hotspots + Tier-2 synthesis…"):
+    with _stage("7/7 Drift verdict · Jev on emerging hotspots + 1 synthesis call" if not no_llm
+                else "7/7 Drift verdict · rule-based"):
         verdict, d_signals, dt_usage, d_usage = judge_drift(
             report, head, top, use_llm=not no_llm, cache_dir=cache_dir)
-    _print_verdict(verdict)
 
-    console.print()
-    console.print("[bold]HEAD findings[/bold]")
-    _print_costs(t_usage, usage)
-    console.print("[bold]Drift verdict[/bold]")
-    _print_costs(dt_usage, d_usage)
     head_cost, drift_cost = cost_summary(t_usage, usage), cost_summary(dt_usage, d_usage)
     total = {k: (head_cost[k]["usd"] or 0.0) + (drift_cost[k]["usd"] or 0.0)
              for k in ("analysis_total", "run_live")}
-    console.print(f"[bold]Compare total:[/bold] analysis {_usd(total['analysis_total'])} · "
-                  f"this run (live) {_usd(total['run_live'])} "
-                  f"[dim](deterministic stages {det_secs:.1f}s)[/dim]")
-
     drift_payload: dict[str, Any] = {
         "report": report.to_dict(),
         "verdict": verdict_to_dict(verdict),
@@ -437,17 +567,101 @@ def compare_cmd(
         "cost": drift_cost,
         "cost_total_usd": {k: round(v, 9) for k, v in total.items()},
     }
-    out = out or Path("reports") / f"{Path(report.repo_path).name}_drift.html"
+    out = out or REPORTS_DIR / f"{Path(report.repo_path).name}_drift.html"
     max_nodes = int((rules.get("limits") or {}).get("max_graph_nodes_rendered", DEFAULT_MAX_NODES))
-    written = render_report(head, judgments, usage, signals, t_usage, out,
-                            max_nodes=max_nodes, drift=drift_payload)
-    console.print(f"[green]Drift report written to {written}[/green]")
+    with _stage("Report · self-contained HTML with AI Drift tab"):
+        written = render_report(head, judgments, usage, signals, t_usage, out,
+                                max_nodes=max_nodes, drift=drift_payload)
+
+    console.print()
+    ui.repo_panel(console, head, title="HEAD")
+    _print_drift(report)
+    _print_verdict(verdict)
+    console.print()
+    console.print("[bold]HEAD findings[/bold]")
+    _print_costs(t_usage, usage)
+    console.print("[bold]Drift verdict[/bold]")
+    _print_costs(dt_usage, d_usage)
     if json_out is not None:
         json_out.parent.mkdir(parents=True, exist_ok=True)
         json_out.write_text(json.dumps(drift_payload, indent=2, ensure_ascii=False) + "\n",
                             encoding="utf-8")
-        console.print(f"[green]Drift JSON written to {json_out}[/green]")
+        console.print(f"[green]Drift JSON written to {ui.file_link(json_out)}[/green]")
+
+    k = report.kpis
+    style = ui.VERDICT_STYLE.get(verdict.verdict, "bold yellow")
+    rows = [
+        ("Verdict", f"[{style}]{verdict.verdict}[/{style}] [dim](confidence {verdict.confidence} · "
+                    f"{'AI' if verdict.source != 'deterministic' else 'rule-based'})[/dim]"),
+        ("Snapshots", f"{report.baseline.short_sha} ({report.baseline.date[:10]}) → "
+                      f"{report.head.short_sha} ({report.head.date[:10]})"),
+        ("Health", f"{k['health_score'].before:g} → {k['health_score'].after:g} "
+                   f"({k['health_score'].delta:+g})"),
+        ("Growth", f"{ui.compact(k['files'].before)} → {ui.compact(k['files'].after)} files · "
+                   f"{ui.compact(k['loc'].before)} → {ui.compact(k['loc'].after)} LOC"),
+        ("Violations", f"+{report.new_violations_total:,} new / −{report.resolved_violations:,} resolved"),
+    ]
+    if report.emerging_hotspots:
+        e = report.emerging_hotspots[0]
+        rows.append(("Top emerging", f"{Path(e.file_path).name} [dim]({e.status}, risk "
+                                     f"{e.risk_before:.0f}→{e.risk_after:.0f})[/dim]"))
+    rows.append(("AI cost", f"{_usd_short(total['analysis_total'])} analysis · "
+                            f"{_usd_short(total['run_live'])} this run"))
+    rows.append(("Time", f"{time.perf_counter() - t_start:.1f}s"))
+    _finish(written, open_it, rows, "Drift compare complete")
+    return written
+
+
+# --------------------------------------------------------------- interactive
+
+
+def _pick_repo() -> Path:
+    found = targets.discover()
+    t = Table(title="Repositories", title_justify="left", box=None, padding=(0, 2))
+    t.add_column("#", justify="right", style="bold cyan")
+    t.add_column("Repository", style="bold")
+    t.add_column("Path", style="grey62", overflow="fold")
+    t.add_column("History", style="grey62")
+    for i, c in enumerate(found, start=1):
+        t.add_row(str(i), c.name, str(c.path), "shallow" if c.shallow else "full")
+    if found:
+        console.print(t)
+    else:
+        console.print("[dim]No repositories found in ../repos, ./repos or the current directory.[/dim]")
+    while True:
+        answer = Prompt.ask(
+            "[bold]Pick a repo number[/bold], or paste a GitHub URL / local path",
+            default="1" if found else None, console=console)
+        answer = (answer or "").strip()
+        if answer.isdigit() and 1 <= int(answer) <= len(found):
+            return found[int(answer) - 1].path
+        if answer:
+            try:
+                return _resolve_target(answer)
+            except click.ClickException as exc:
+                console.print(f"[red]{exc.message}[/red]")
+        else:
+            console.print("[red]Please enter a number, URL or path.[/red]")
+
+
+def _interactive(ctx: click.Context) -> None:
+    ctx.meta["interactive"] = True
+    ui.brand_header(console, "Interactive mode · Ctrl+C to quit")
+    try:
+        path = _pick_repo()
+        console.print()
+        for key, label in MODES.items():
+            console.print(f"  [bold cyan]{key}[/bold cyan]  {label}")
+        mode = Prompt.ask("[bold]Mode[/bold]", choices=list(MODES), default="1", console=console)
+    except (KeyboardInterrupt, EOFError):
+        console.print("\n[dim]Bye.[/dim]")
+        ctx.exit(0)
+    console.print()
+    if mode == "2":
+        run_compare_cmd(path, open_it=True, offer_fetch=True)
+    else:
+        run_analyze(path, no_llm=mode == "3", open_it=True)
 
 
 if __name__ == "__main__":
-    main()
+    main(prog_name="codejudge")

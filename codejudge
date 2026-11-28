@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Zero-activation launcher: ./codejudge [TARGET | COMMAND] [OPTIONS]
+# Works from any directory and through symlinks, without activating .venv.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+PY="$ROOT/.venv/bin/python"
+if [[ ! -x "$PY" ]]; then
+  echo "codejudge: no virtualenv at $ROOT/.venv" >&2
+  echo "  set it up once:  python3 -m venv .venv && .venv/bin/pip install -e ." >&2
+  exit 1
+fi
+# -P: never put the caller's cwd on sys.path (an analyzed repo may have its own `src/`).
+PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" exec "$PY" -P -m src.cli "$@"

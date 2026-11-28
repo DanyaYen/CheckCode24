@@ -2,7 +2,7 @@
 
 Codebase visualization and architectural judging tool (**CHECK24 x hackaTUM** challenge).
 
-CheckCode24 turns a large multi-language repository (Java, TypeScript/JavaScript, Python)
+CheckCode24 turns a large multi-language repository (Java, TypeScript/JavaScript, Python, C/C++)
 into a short, prioritized list of architectural findings. Each finding links to a graph node,
 concrete metrics and verified source lines. It also renders a self-contained interactive HTML
 report. The `compare` command measures architectural drift between two snapshots. It answers
@@ -14,7 +14,7 @@ after March 2025.
 | Stage | What | Module | Kind |
 |---|---|---|---|
 | 1 Repository | commit SHA, git churn (last 300 commits) | `src/analyzer/repo.py` | deterministic |
-| 2 Parse | Java / TS / JS / Python import resolution | `src/analyzer/parser.py` | deterministic |
+| 2 Parse | Java / TS / JS / Python import and C/C++ include resolution | `src/analyzer/parser.py` | deterministic |
 | 3 Model | file dependency graph, module graph | `src/analyzer/graph.py` | deterministic |
 | 4 Visualize | single-file HTML report (Cytoscape.js + highlight.js) | `src/visualizer/html_report.py` | deterministic |
 | 5 Analyze | bounded cycle search, Risk Score, layer/boundary rules, 0–100 health grade | `src/analyzer/graph.py` | deterministic |
@@ -48,11 +48,22 @@ ranking and fact-only summaries, so a report is always produced.
 Requires Python **3.11+** and `git`.
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate
-pip install -e .
+python3 -m venv .venv
+.venv/bin/pip install -e .
 cp .env.example .env      # then set LLM_API_KEY to your team key
 ```
+
+No activation is needed afterwards. The repo-root launcher `./codejudge` calls
+`.venv/bin/python` directly and works from any directory. To get a global `codejudge`
+command:
+
+```bash
+mkdir -p ~/.local/bin
+ln -sf "$(pwd)/.venv/bin/codejudge" ~/.local/bin/codejudge   # or: ln -sf "$(pwd)/codejudge" ~/.local/bin/
+```
+
+Reports go to `reports/` and the LLM cache to `.judge_cache/` inside this project, whatever
+directory you run from. `.env` is read from the project root as well.
 
 `.env` (git-ignored) configures the CHECK24 proxy. Endpoints and model names are never
 hardcoded:
@@ -67,22 +78,53 @@ hardcoded:
 
 ## Usage
 
+There are three ways to run it:
+
+```bash
+./codejudge                                        # 1. interactive menu
+./codejudge ../repos/Artemis                       # 2. shorthand: full AI audit, opens the report
+./codejudge https://github.com/ls1intum/Artemis    #    GitHub URL: clone into ../repos, then audit
+./codejudge . --no-llm --no-open                   #    deterministic, no browser
+./codejudge analyze ../repos/Artemis --top 5       # 3. explicit subcommands for scripting
+./codejudge compare ../repos/Artemis --before 2025-03-01
+```
+
+- **Interactive menu** (`codejudge` with no arguments):
+  - lists the git repositories found in `../repos`, `./repos` and the current directory;
+  - pick one by number, or paste a GitHub URL or local path;
+  - choose a mode: `1` Full AI Audit (Jev + DeepSeek), `2` AI Drift Compare (Pre/Post Mar
+    2025), or `3` Fast Deterministic Only;
+  - the report opens in your browser when it's done. If a clone is too shallow for mode 2,
+    the menu offers to run the needed `git fetch`.
+- **Shorthand** (`codejudge <path|url>`): the same as
+  `codejudge analyze <target> --top 5 --open`.
+- **GitHub URLs** (`https://`, `http://`, `git@`) are cloned once into `../repos/<name>` with
+  `--shallow-since=2025-02-01`. If that history contains no commit before 2025-03-01 (quiet
+  repos), the clone is retried with more history, so `compare` always has a baseline.
+- **Reports** default to `reports/<repo>.html` and `reports/<repo>_drift.html`.
+- **Browser:** `--open/--no-open` controls it. It defaults to on for the menu and the
+  shorthand, and off for the explicit `analyze` / `compare` subcommands.
+- **Terminal output:** each stage shows a spinner and ends with a `✓` line. A header panel
+  shows the A–F health grade and key metrics, and the run ends with a summary box: top
+  findings, AI cost, and a clickable link to the report.
+
 ### `analyze`: rank the architectural hotspots of one snapshot
 
 ```bash
 # Full run: deterministic analysis, then Jev triage, then DeepSeek judgment of the Top 5
-codejudge analyze /path/to/repo --top 5 --out reports/report.html
+codejudge analyze /path/to/repo --top 5
 
 # Deterministic dry run (0 tokens), plus the full analysis as JSON
 codejudge analyze /path/to/repo --no-llm --json reports/analysis.json
 ```
 
-Options: `--rules <yaml>` (default `rules/default_rules.yaml`), `--cache-dir`, `--json`.
+Options: `--out`, `--json`, `--rules <yaml>` (default `rules/default_rules.yaml`),
+`--no-llm`, `--open/--no-open`, `--cache-dir`.
 
 ### `compare`: architectural drift before vs. after a date
 
 ```bash
-codejudge compare /path/to/repo --before 2025-03-01 --top 5 --out reports/repo_drift.html
+codejudge compare /path/to/repo --before 2025-03-01 --top 5      # -> reports/<repo>_drift.html
 ```
 
 1. **Baseline:** the last commit before `--before` (`git rev-list -n 1 --before=<date> HEAD`).

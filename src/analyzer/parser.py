@@ -1,9 +1,10 @@
-"""Stage 2: Fast deterministic multi-language parsing for Java, TS/JS, and Python."""
+"""Stage 2: Fast deterministic multi-language parsing for Java, TS/JS, Python and C/C++."""
 
 from __future__ import annotations
 
 import ast
 import os
+import posixpath
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,7 +15,10 @@ SUPPORTED_EXTENSIONS: dict[str, str] = {
     ".tsx": "typescript",
     ".js": "javascript",
     ".py": "python",
+    **dict.fromkeys((".cpp", ".cc", ".cxx", ".c", ".h", ".hpp", ".hh", ".hxx"), "cpp"),
 }
+
+_CPP_ROOT_DIRS = {"SourceFiles", "src", "include"}
 
 EXCLUDED_DIRS: frozenset[str] = frozenset(
     {
@@ -65,6 +69,23 @@ _PY_FROM_IMPORT_RE = re.compile(
     re.MULTILINE,
 )
 _PY_IMPORT_RE = re.compile(r"^\s*import\s+([a-zA-Z0-9_.,\s]+)", re.MULTILINE)
+
+# Consume quoted literals as units so comment markers inside them stay inert.
+_CPP_LEX_RE = re.compile(
+    r'//(?:\\\n|[^\n])*|/\*[\s\S]*?(?:\*/|\Z)|'
+    r'R"(?P<delimiter>[^()\s\\]{0,16})\([\s\S]*?\)(?P=delimiter)"|'
+    r'"(?:\\[\s\S]|[^"\\\n])*"|\'(?:\\[\s\S]|[^\'\\\n])*\''
+)
+_CPP_DIRECTIVE_RE = re.compile(r"^[ \t]*#(?:\\\n|[^\n])*", re.M)
+_CPP_INCLUDE_RE = re.compile(r'#[ \t]*include[ \t]*(?:"([^"\n]+)"|<([^>\n]+)>)')
+_CPP_TYPE_RE = re.compile(
+    r'(?:template\s*<[^;{}]*>\s*)?(?:inline\s+|typedef\s+)?'
+    r'(?:class|struct|namespace)\s+([A-Za-z_]\w*)\s*(?=final\b|[:<]|$)'
+)
+_CPP_FUNCTION_RE = re.compile(
+    r'(?:[\w:<>,*&~\s]+\s+|[\w:<>,\s]+[*&]\s*)?'
+    r'([\w:~]+)\s*\([^;{}]*\)\s*(?:const\s*)?(?:noexcept\s*)?(?:->\s*[\w:<>,*&\s]+)?$'
+)
 
 
 @dataclass(frozen=True)
@@ -147,6 +168,14 @@ def infer_module_name(rel_posix: str, java_package: str | None = None) -> str:
     """Extract a concise, human-meaningful top-level architectural module name."""
     parts = Path(rel_posix).parts
 
+    if SUPPORTED_EXTENSIONS.get(Path(rel_posix).suffix.lower()) == "cpp":
+        directories = parts[:-1]
+        for i in reversed(range(len(directories))):
+            if directories[i] in _CPP_ROOT_DIRS:
+                domain = directories[i + 1] if i + 1 < len(directories) else "root"
+                return f"cpp:{domain}"
+        return f"cpp:{directories[0] if directories else 'root'}"
+
     # Java package-based domain extraction (e.g., de.tum.in.www1.artemis.exercise -> java:exercise)
     if java_package:
         pkg_parts = java_package.split(".")
@@ -227,6 +256,52 @@ def _extract_ts_js_facts(
             raw_imports.append((line_no, spec.strip()))
 
     return primary_symbol, primary_symbol_line, raw_imports
+
+
+def _extract_cpp_facts(text: str) -> tuple[str | None, int, list[tuple[int, str]]]:
+    """Extract literal includes and the first recognizable file-scope declaration."""
+    def mask_literal(match: re.Match[str]) -> str:
+        token = match[0]
+        # Ordinary single-line quotes include the spelling of a quoted header.
+        if token.startswith(('"', "'")) and "\n" not in token:
+            return token
+        return " " + "\n" * token.count("\n")
+
+    code = _CPP_LEX_RE.sub(mask_literal, text)
+    imports: list[tuple[int, str]] = []
+    previous = 0
+    line = 1
+
+    def directive(match: re.Match[str]) -> str:
+        nonlocal previous, line
+        line += code.count("\n", previous, match.start())
+        previous = match.start()
+        include = _CPP_INCLUDE_RE.match(match[0].lstrip().replace("\\\n", ""))
+        if include:
+            imports.append((line, include[1] or include[2]))
+        return "\n" * match[0].count("\n")
+
+    declarations = _CPP_DIRECTIVE_RE.sub(directive, code)
+    start = depth = 0
+    for boundary in re.finditer(r'''("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|[;{}]''', declarations):
+        if boundary[1]:
+            continue
+        if depth == 0 and boundary[0] == "{":
+            chunk = declarations[start:boundary.start()]
+            stripped = chunk.lstrip()
+            symbol = _CPP_TYPE_RE.match(stripped)
+            if symbol is None:
+                symbol = _CPP_FUNCTION_RE.fullmatch(stripped.rstrip())
+            if symbol:
+                offset = start + len(chunk) - len(stripped) + symbol.start(1)
+                return symbol[1], declarations.count("\n", 0, offset) + 1, imports
+        if boundary[0] == "{":
+            depth += 1
+        elif boundary[0] == "}":
+            depth = max(0, depth - 1)
+        if depth == 0:
+            start = boundary.end()
+    return None, 1, imports
 
 
 def _extract_python_facts(
@@ -325,6 +400,9 @@ def parse_repository(root_path: str | Path) -> ParseResult:
     java_pkg_to_files: dict[str, list[str]] = {}
     py_module_to_file: dict[str, str] = {}
     known_files: set[str] = set()
+    cpp_files: set[str] = set()
+    cpp_root_paths: dict[str, str | None] = {}
+    cpp_suffixes: dict[str, str | None] = {}
     webapp_roots_set: set[str] = {"src", "src/main/webapp"}
 
     for full_path in source_paths:
@@ -362,6 +440,15 @@ def parse_repository(root_path: str | Path) -> ParseResult:
                 if prefix:
                     webapp_roots_set.add(prefix)
                     webapp_roots_set.add(f"{prefix}/app")
+        elif language == "cpp":
+            primary_sym, sym_line, raw_imports = _extract_cpp_facts(text)
+            cpp_files.add(rel_posix)
+            parts = rel_posix.split("/")
+            for i in range(len(parts)):
+                suffix = "/".join(parts[i:])
+                cpp_suffixes[suffix] = None if suffix in cpp_suffixes else rel_posix
+                if i == 0 or parts[i - 1] in _CPP_ROOT_DIRS:
+                    cpp_root_paths[suffix] = None if suffix in cpp_root_paths else rel_posix
         elif language == "python":
             primary_sym, sym_line, raw_imports = _extract_python_facts(text)
             no_ext = rel_posix[:-3] if rel_posix.endswith(".py") else rel_posix
@@ -443,6 +530,18 @@ def parse_repository(root_path: str | Path) -> ParseResult:
                         line=line_no,
                         raw_import=spec,
                     )
+
+        elif pfile.language == "cpp":
+            directory = posixpath.dirname(rel_posix)
+            for line_no, spec in pfile.raw_imports:
+                local = posixpath.normpath(posixpath.join(directory, spec))
+                if local in cpp_files:
+                    target = local
+                else:
+                    key = posixpath.normpath(spec)
+                    target = cpp_root_paths.get(key, cpp_suffixes.get(key))
+                if target and target != rel_posix and target not in seen_targets:
+                    seen_targets[target] = ImportEdge(rel_posix, target, line_no, spec)
 
         elif pfile.language == "python":
             source_pkg_parts = Path(rel_posix).parent.parts

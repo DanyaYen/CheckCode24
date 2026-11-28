@@ -1003,7 +1003,7 @@ details.healthy > summary::after { content: "▸"; margin-left: auto; color: var
 
   // ---------------------------------------------------------------- code viewer
   const codeBox = $("code"), tokCache = {};
-  const LANG = { java: "java", typescript: "typescript", javascript: "javascript", python: "python" };
+  const LANG = { java: "java", typescript: "typescript", javascript: "javascript", python: "python", cpp: "cpp" };
   const SAFE_CLASS = /^[A-Za-z0-9_-]+$/;
   function tokenize(path, lines, language) {
     if (tokCache[path]) return tokCache[path];
@@ -1045,6 +1045,7 @@ details.healthy > summary::after { content: "▸"; margin-left: auto; color: var
     $("code-path").title = path;
     $("code-range").textContent = start ? "L" + start + (end && end !== start ? "–" + end : "") : "";
     const lang = node ? node.language : null;
+    codeBox.className = LANG[lang] ? "code language-" + LANG[lang] : "code";
     $("code-lang").hidden = !lang; $("code-lang").textContent = lang === "typescript" ? "ts" : lang === "javascript" ? "js" : lang === "python" ? "py" : (lang || "");
     const inN = dep ? dep.in_total : 0, outN = dep ? dep.out_total : 0;
     setChip($("chip-in"), "←", "Incoming (" + fmtInt(inN) + ")", inN);

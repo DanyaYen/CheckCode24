@@ -17,7 +17,7 @@ This repository implements a codebase visualization and architectural judging to
 | Bonus | Drift — baseline worktree + before/after deltas (Stages 1–5 on both snapshots) | `src/analyzer/compare.py` | deterministic |
 | Bonus | Drift verdict — Tier-1 triage of emerging hotspots + ONE grounded Tier-2 synthesis | `src/judge/drift_judge.py` | LLM |
 
-CLI entry point: `src/cli.py` (`codejudge analyze`, `codejudge compare`). Both commands MUST use the shared `run_pipeline()` for Stages 1–5 so that snapshots are analyzed identically.
+CLI entry point: `src/cli.py` (`codejudge analyze`, `codejudge compare`, shorthand `codejudge <path|url>`, and an interactive menu when run with no arguments); target resolution and GitHub auto-clone live in `src/targets.py`, Rich panels in `src/ui.py`, and `./codejudge` is the zero-activation launcher. Both commands MUST use the shared `run_pipeline()` for Stages 1–5 so that snapshots are analyzed identically. Explicit subcommands must stay script-friendly (no prompts, `--no-open` by default).
 
 - **Stages 1–5 MUST be 100% deterministic static/git engineering.** No LLM calls, no randomness, no dependence on filesystem, dict or set iteration order.
 - **Stages 6–7 sit strictly ON TOP of verified deterministic facts.** They receive only ranked metrics and bounded code excerpts.

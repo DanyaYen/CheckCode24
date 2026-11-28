@@ -44,6 +44,14 @@ layers:
 #     to: ["java:*", "app:*"]
 #     reason: "core must not depend on feature modules"
 forbidden_module_dependencies:
+  - name: cpp-base-depends-on-application
+    from: "cpp:base"
+    to: ["cpp:main", "cpp:window"]
+    reason: "base utilities should be reusable independently of application and window code"
+  - name: cpp-ui-depends-on-main
+    from: "cpp:ui"
+    to: "cpp:main"
+    reason: "UI components should receive application services through their callers"
   - name: web-bypasses-service
     from: ["*/web/*", "web/*", "*/rest/*", "rest/*", "*/controller/*", "controller/*",
            "*/controllers/*", "controllers/*", "*/resource/*", "resource/*"]

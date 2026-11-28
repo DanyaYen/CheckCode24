@@ -47,7 +47,14 @@ CO_AUTHOR_RE = re.compile(r"^co-authored-by:", re.IGNORECASE | re.MULTILINE)
 
 
 class CompareError(Exception):
-    """User-facing error (bad repo, unreachable baseline, shallow clone)."""
+    """User-facing error (bad repo, unreachable baseline, shallow clone).
+
+    `fetch_args` is set when deepening a shallow clone would fix it.
+    """
+
+    def __init__(self, message: str, fetch_args: list[str] | None = None) -> None:
+        super().__init__(message)
+        self.fetch_args = fetch_args
 
 
 # ----------------------------------------------------------------------- git
@@ -80,9 +87,13 @@ def _parse_date(before: str) -> date:
         raise CompareError(f"--before must be an ISO date (YYYY-MM-DD), got {before!r}") from exc
 
 
-def _fetch_hint(root: Path, before: str) -> str:
+def _fetch_args(root: Path, before: str) -> list[str]:
     since = (_parse_date(before) - timedelta(days=SUGGESTED_HISTORY_DAYS)).isoformat()
-    return f"git -C {root} fetch --shallow-since={since} origin"
+    return ["git", "-C", str(root), "fetch", f"--shallow-since={since}", "origin"]
+
+
+def _fetch_hint(root: Path, before: str) -> str:
+    return " ".join(_fetch_args(root, before))
 
 
 @dataclass(frozen=True)
@@ -110,7 +121,8 @@ def resolve_baseline(root: Path, before: str) -> Snapshot:
             raise CompareError(
                 f"This clone is shallow and its oldest commit ({oldest[:10]}) is after "
                 f"{before}, so no baseline snapshot can be resolved.\n"
-                f"Deepen the history, then re-run:\n  {_fetch_hint(root, before)}"
+                f"Deepen the history, then re-run:\n  {_fetch_hint(root, before)}",
+                fetch_args=_fetch_args(root, before),
             )
         raise CompareError(f"No commit before {before} on HEAD (repository starts {oldest[:10]}).")
     return _snapshot(root, sha)
